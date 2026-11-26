@@ -3,9 +3,10 @@
 import argparse
 import json
 import os
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -191,6 +192,14 @@ def render_card(case: Case, index: int, fonts: dict[int, ImageFont.FreeTypeFont]
     return image
 
 
+def stage_file(directory: Path, cleanup: ExitStack) -> Path:
+    # 在目标目录内创建文件，让它继承该目录的 Windows 访问权限。
+    path = directory / f".dataset-{uuid4().hex}.tmp"
+    with path.open("xb"):
+        cleanup.callback(path.unlink, missing_ok=True)
+    return path
+
+
 def generate_dataset(output_dir: Path, font_path: Path) -> int:
     cases = [case_config(case) for case in CASES]
     card_ids = [card.card_id for case in CASES for card in case.cards]
@@ -198,22 +207,22 @@ def generate_dataset(output_dir: Path, font_path: Path) -> int:
         raise ValueError("每张卡片的编号必须全局唯一。")
 
     fonts = {size: ImageFont.truetype(str(font_path), size=size) for size in (18, 24, 36)}
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".dataset-", dir=output_dir) as directory:
-        staging = Path(directory)
+    cards_dir = output_dir / "cards"
+    cards_dir.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as cleanup:
+        staged_cards = []
         for case in CASES:
             for index, card in enumerate(case.cards):
                 image = render_card(case, index, fonts)
-                image.save(staging / f"{card.card_id}.png", format="PNG")
+                staged_card = stage_file(cards_dir, cleanup)
+                image.save(staged_card, format="PNG")
+                staged_cards.append((staged_card, cards_dir / f"{card.card_id}.png"))
 
-        manifest = staging / "cases.json"
+        manifest = stage_file(output_dir, cleanup)
         manifest.write_text(json.dumps(cases, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        cards_dir = output_dir / "cards"
-        cards_dir.mkdir(exist_ok=True)
-        for card_id in card_ids:
-            filename = f"{card_id}.png"
-            (staging / filename).replace(cards_dir / filename)
+        for staged_card, destination in staged_cards:
+            staged_card.replace(destination)
         manifest.replace(output_dir / "cases.json")
     return len(card_ids)
 
