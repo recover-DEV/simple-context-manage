@@ -124,3 +124,10 @@ class AgentTests(unittest.TestCase):
         self.assertIsNone(records[0]["stop_reason"])
         self.assertEqual(requests[1][-1], {"role": "user", "content": records[0]["reminder"]})
         self.assertNotIn("request_config", records[1])
+
+    def test_none_content_with_tool_calls_normalized(self):
+        first = reply(call("read", "read_card", {"card_id": "K37"}))
+        first.choices[0].message.content = None
+        result, requests, _ = self.simulate([first, reply(self.submit)])
+        self.assertEqual(result["stop_reason"], "submitted_correct")
+        self.assertEqual(requests[1][2]["content"], "")

@@ -20,7 +20,8 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEM_PROMPT = (
-    "你是校务通知查证助手。用 read_card 查看指定编号的卡片，可以回读。"
+    "你是校务通知查证助手，请用中文简短回复。用 read_card 查看指定编号的卡片，可以回读。"
+    "若卡片底部显示「流转状态：已定稿」，说明已是最终版，不要猜测不存在的卡片编号。"
     "根据题目的版本要求核实字段，最后调用 submit_answer 提交原文。"
 )
 PARAMS = {
@@ -62,10 +63,9 @@ TOOLS = [
 
 # 执行工具调用（读取图片/提交答案），并返回模型的下一轮交互信息
 def handle_reply(message: dict, cards: dict[str, Path]) -> tuple[Turn, dict | None]:
-    turn = Turn({"role": "assistant", "content": message.get("content")})
+    turn = Turn({"role": "assistant", "content": message.get("content") or ""})
     calls = message.get("tool_calls") or []
     if not calls:
-        turn.assistant["content"] = message.get("content") or ""
         turn.reminder = "请使用 read_card 查阅卡片，或使用 submit_answer 提交最终答案。"
         return turn, None
 
