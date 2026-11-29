@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from collections import Counter
@@ -113,44 +114,109 @@ def handle_reply(message: dict, cards: dict[str, Path]) -> tuple[Turn, dict | No
         turn.tool_results.append({"role": "tool", "tool_call_id": call["id"], "content": result})
     return turn, submission
 
-# 调用模型执行一步，并返回本轮交互信息和记录字典
+
+def compact_usage(usage) -> dict | None:
+    if usage is None:
+        return None
+    raw = usage.model_dump(mode="json", exclude_unset=True)
+    return {key: raw[key] for key in METRICS.values() if key in raw}
+
+
+
+def compact_call(call: dict) -> dict:
+    function = call.get("function") or {}
+    name, raw_args = function.get("name"), function.get("arguments")
+    args = raw_args
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            pass
+    return {"tool": name, "args": args}
+
+
+
+def compact_actions(turn: Turn) -> list[dict]:
+    loaded_ids = {observation.card_id for observation in turn.observations}
+    result_by_id = {item["tool_call_id"]: item["content"] for item in turn.tool_results}
+    actions = []
+    for call in turn.assistant.get("tool_calls", []):
+        entry = compact_call(call)
+        result = result_by_id.get(call["id"])
+        if entry["tool"] == "read_card" and isinstance(entry["args"], dict):
+            loaded = entry["args"].get("card_id") in loaded_ids
+            entry["loaded"] = loaded
+            if not loaded and result:
+                entry["result"] = result
+        elif entry["tool"] == "submit_answer":
+            if result != "已收到提交。":
+                entry["result"] = result
+        elif result:
+            entry["result"] = result
+        actions.append(entry)
+    return actions
+
+
+
+def build_request_config(model: str, case: dict, max_steps: int,
+                         system_fingerprint: str | None = None) -> dict:
+    canonical = {
+        "model": model, **PARAMS, "tools": TOOLS, "max_steps": max_steps,
+        "system_prompt": SYSTEM_PROMPT, "question": case["question"],
+    }
+    digest = hashlib.sha256(
+        json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+    config = {
+        "model": model,
+        "temperature": PARAMS["temperature"],
+        "max_tokens": PARAMS["max_tokens"],
+        "thinking": PARAMS["extra_body"]["thinking"]["type"],
+        "tools": [tool["function"]["name"] for tool in TOOLS],
+        "max_steps": max_steps,
+        "config_hash": digest,
+    }
+    if system_fingerprint:
+        config["system_fingerprint"] = system_fingerprint
+    return config
+
+
+# 调用模型执行一步，并返回本轮交互信息和精简后的实验记录
 def execute_step(client: OpenAI, model: str, messages: list[dict],
                  cards: dict[str, Path]) -> tuple[Turn | None, dict]:
-    record = {
-        "assistant_text": None,
-        "action": [],
-        "tool_results": [],
-        "observations": [],
-        "step_usage": None,
-    }
+    record: dict = {"step_usage": None}
     try:
         response = client.chat.completions.create(model=model, messages=messages, tools=TOOLS, **PARAMS)
-        record["model"] = response.model
-        record["system_fingerprint"] = response.system_fingerprint
-        if response.usage is not None:
-            record["step_usage"] = response.usage.model_dump(mode="json", exclude_unset=True)
+        if response.system_fingerprint:
+            record["_system_fingerprint"] = response.system_fingerprint
+        record["step_usage"] = compact_usage(response.usage)
         if not response.choices:
             raise ValueError("响应缺少 choices。")
 
         choice = response.choices[0]
         message = choice.message.model_dump(mode="json", exclude_none=True)
-        record["finish_reason"] = choice.finish_reason
-        record["assistant_text"] = message.get("content")
-        record["action"] = message.get("tool_calls", [])
+        assistant_text = (message.get("content") or "").strip()
+        if assistant_text:
+            record["assistant_text"] = assistant_text
+        raw_calls = message.get("tool_calls") or []
+        if raw_calls:
+            record["actions"] = [compact_call(item) for item in raw_calls]
+
         turn, submission = handle_reply(message, cards)     # 执行工具调用，返回本轮交互信息和提交结果
-        record["tool_results"] = turn.tool_results
-        record["reminder"] = turn.reminder
-        record["observations"] = [
-            {"card_id": observation.card_id, "image_path": str(observation.path)}
-            for observation in turn.observations
-        ]
+        actions = compact_actions(turn)
+        if actions:
+            record["actions"] = actions
+        if turn.reminder:
+            record["reminder"] = turn.reminder
         if submission is not None:
             record["submission"] = submission
         return turn, record
     except (APIError, ValueError) as exc:
         record["error"] = type(exc).__name__
         if isinstance(exc, APIError):
-            record["http_status"] = getattr(exc, "status_code", None)
+            status_code = getattr(exc, "status_code", None)
+            if status_code is not None:
+                record["http_status"] = status_code
         else:
             record["error_detail"] = str(exc)
         return None, record
@@ -185,12 +251,18 @@ def summarize_run(case: dict, record: dict, reads: Counter, totals: dict,
     if hits is not None and misses is not None and hits + misses > 0:
         cache_hit_rate = hits / (hits + misses)
     tool_reads = reads.total()
+    expected = case["expected_answer"]
+    submission = record.get("submission") or {}
     return {
         "case_id": case["case_id"],
         "category": case["category"],
         "strategy": record["strategy"],
         "success": record["stop_reason"] == "submitted_correct",
         "stop_reason": record["stop_reason"],
+        "expected_field_a": expected["field_a"],
+        "expected_field_b": expected["field_b"],
+        "submitted_field_a": submission.get("field_a"),
+        "submitted_field_b": submission.get("field_b"),
         "model_calls": record["step"],
         "tool_reads": tool_reads,
         "reread_count": tool_reads - len(reads),
@@ -226,23 +298,31 @@ def run_case(client: OpenAI, case: dict, strategy: str, *, model: str = "deepsee
             if step == compare_step:
                 print_context_comparison(case["question"], trace, step)
 
-            turn, record = execute_step(client, model, messages, cards)
-            record.update({
-                "case_id": case["case_id"], "strategy": strategy, "step": step,
-                **context,
-            })
+            turn, step_record = execute_step(client, model, messages, cards)
+            fingerprint = step_record.pop("_system_fingerprint", None)
+            record: dict = {
+                "case_id": case["case_id"],
+                "strategy": strategy,
+                "step": step,
+            }
             if step == 1:
-                record["request_config"] = {
-                    "model": model, **PARAMS, "tools": TOOLS, "max_steps": max_steps,
-                    "system_prompt": SYSTEM_PROMPT, "question": case["question"],
-                }
+                record["request_config"] = build_request_config(model, case, max_steps, fingerprint)
+            record["visible_card_ids"] = context["visible_card_ids"]
+            record["visible_image_ids"] = context["visible_image_ids"]
+            for key in ("assistant_text", "actions", "reminder", "submission",
+                        "error", "http_status", "error_detail"):
+                if key in step_record and step_record[key] is not None:
+                    record[key] = step_record[key]
+            record["step_usage"] = step_record["step_usage"]
+
             if turn is not None:
                 trace.append(turn)
                 reads.update(observation.card_id for observation in turn.observations)
 
             accumulate_usage(totals, record["step_usage"])
-            record["stop_reason"] = get_stop_reason(record, case["expected_answer"], step, max_steps)
-            if record["stop_reason"]:
+            stop_reason = get_stop_reason(record, case["expected_answer"], step, max_steps)
+            if stop_reason:
+                record["stop_reason"] = stop_reason
                 record["summary"] = summarize_run(case, record, reads, totals, path, perf_counter() - started)
             log.write(json.dumps(record, ensure_ascii=False) + "\n")
             log.flush()
@@ -254,9 +334,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", required=True, help="data/cases.json 中的 case_id")
     parser.add_argument("--strategy", choices=STRATEGIES, default="full")
+    parser.add_argument("--max-steps", "--max_steps", dest="max_steps", type=int, default=12,
+                        help="最大模型调用步数，默认 12")
     parser.add_argument("--compare-step", type=int, help="打印同一历史在本次请求下的三种消息摘要")
     parser.add_argument("--trace-dir", type=Path, default=ROOT / "results/traces")
     args = parser.parse_args()
+    if args.max_steps < 1:
+        parser.error("--max-steps 须为正整数")
     cases = json.loads((ROOT / "data/cases.json").read_text(encoding="utf-8"))
     case = next((item for item in cases if item["case_id"] == args.case), None)
     if case is None:
@@ -268,7 +352,7 @@ def main() -> int:
     with OpenAI(api_key=key, base_url=os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com",
                 max_retries=0, timeout=60.0) as client:
         result = run_case(client, case, args.strategy, model=os.getenv("DEEPSEEK_MODEL") or "deepseek-flash",
-                          compare_step=args.compare_step, trace_dir=args.trace_dir)
+                          max_steps=args.max_steps, compare_step=args.compare_step, trace_dir=args.trace_dir)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["success"] else 1
 

@@ -67,10 +67,7 @@ def completed_trace(path: Path) -> tuple[dict, dict] | None:
 
 
 def check_config(path: Path, config: dict, case: dict, model: str) -> None:
-    expected = {
-        **agent.PARAMS, "model": model, "tools": agent.TOOLS, "max_steps": MAX_STEPS,
-        "system_prompt": agent.SYSTEM_PROMPT, "question": case["question"],
-    }
+    expected = agent.build_request_config(model, case, MAX_STEPS)
     changed = [key for key, value in expected.items() if config.get(key) != value]
     if changed:
         raise ValueError(f"{path.name} 的 {', '.join(changed)} 与当前配置不同，请另选 --results-dir")
@@ -158,7 +155,12 @@ def run_pending(jobs: list[RunKey], cases: dict, rows: dict, directory: Path, mo
                                     trace_dir=directory / "traces", max_steps=MAX_STEPS)
             record_result(rows, result, Path(result["trace_path"]))
             write_summary(directory / "summary.csv", rows)
-            print(f"  {result['stop_reason']}，调用 {result['model_calls']} 次", flush=True)
+            print(
+                f"  {result['stop_reason']}，调用 {result['model_calls']} 次，"
+                f"field_a={result['submitted_field_a']!r} (期望 {result['expected_field_a']!r})，"
+                f"field_b={result['submitted_field_b']!r} (期望 {result['expected_field_b']!r})",
+                flush=True,
+            )
 
 
 def run_batch(args: argparse.Namespace, cases: dict, model: str) -> int:

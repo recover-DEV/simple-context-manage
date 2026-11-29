@@ -89,11 +89,18 @@ class AgentTests(unittest.TestCase):
 
     def test_failure_paths(self):
         wrong = call("wrong", "submit_answer", {"field_a": "其他教室", "field_b": "10:40"})
-        self.assertEqual(self.simulate([reply(wrong)])[0]["stop_reason"], "submitted_wrong")
+        wrong_result = self.simulate([reply(wrong)])[0]
+        self.assertEqual(wrong_result["stop_reason"], "submitted_wrong")
+        self.assertEqual(
+            (wrong_result["expected_field_a"], wrong_result["submitted_field_a"], wrong_result["submitted_field_b"]),
+            ("创新楼214", "其他教室", "10:40"),
+        )
         invalid = call("bad", "read_card", {"card_id": "../secret"})
         result, requests, _ = self.simulate([reply(invalid), reply()], max_steps=2)
         self.assertEqual(requests[1][-1]["tool_call_id"], "bad")
         self.assertEqual((result["stop_reason"], result["tool_reads"]), ("max_steps_reached", 0))
+        self.assertIsNone(result["submitted_field_a"])
+        self.assertIsNone(result["submitted_field_b"])
         result, _, _ = self.simulate([APIError("offline", Mock(headers={}), body=None)])
         self.assertEqual(result["stop_reason"], "api_error")
         self.assertIsNone(result["total_tokens"])
@@ -114,20 +121,36 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result["stop_reason"], "api_error")
         self.assertEqual(result["total_tokens"], 12)
         self.assertEqual(result["tool_reads"], 0)
-        self.assertEqual(records[0]["action"], [duplicate, duplicate])
+        self.assertEqual(records[0]["actions"], [{"tool": "read_card", "args": {"card_id": "K37"}}] * 2)
         self.assertIn("ID 缺失或重复", records[0]["error_detail"])
         self.assertIn("request_config", records[0])
 
     def test_submit_on_last_step(self):
         result, requests, records = self.simulate([reply(), reply(self.submit)], max_steps=2)
         self.assertEqual(result["stop_reason"], "submitted_correct")
-        self.assertIsNone(records[0]["stop_reason"])
+        self.assertNotIn("stop_reason", records[0])
         self.assertEqual(requests[1][-1], {"role": "user", "content": records[0]["reminder"]})
         self.assertNotIn("request_config", records[1])
 
     def test_none_content_with_tool_calls_normalized(self):
         first = reply(call("read", "read_card", {"card_id": "K37"}))
         first.choices[0].message.content = None
-        result, requests, _ = self.simulate([first, reply(self.submit)])
+        result, requests, records = self.simulate([first, reply(self.submit)])
         self.assertEqual(result["stop_reason"], "submitted_correct")
         self.assertEqual(requests[1][2]["content"], "")
+        self.assertNotIn("assistant_text", records[0])
+
+    def test_trace_keeps_only_experiment_fields(self):
+        first = reply(call("read", "read_card", {"card_id": "K37"}))
+        first.usage = first.usage.__class__.model_validate({
+            **first.usage.model_dump(),
+            "prompt_tokens_details": {"cached_tokens": 0},
+        })
+        _, _, records = self.simulate([first, reply(self.submit)])
+        for forbidden in ("roles", "finish_reason", "tool_results", "observations", "model", "reminder"):
+            self.assertNotIn(forbidden, records[0])
+        self.assertEqual(records[0]["actions"], [{"tool": "read_card", "args": {"card_id": "K37"}, "loaded": True}])
+        self.assertEqual(records[0]["request_config"]["tools"], ["read_card", "submit_answer"])
+        self.assertNotIn("prompt_tokens_details", records[0]["step_usage"])
+        self.assertNotIn("stop_reason", records[0])
+        self.assertEqual(records[1]["stop_reason"], "submitted_correct")
